@@ -65,18 +65,102 @@ func (p *ProofU) Verify(pk *gabikeys.PublicKey, context, nonce *big.Int) bool {
 	return p.VerifyWithChallenge(pk, createChallenge(context, nonce, contrib, false))
 }
 
+// ErrInvalidProofStructure is returned when a proof's structure is malformed:
+// its attribute indices are out of range, or its disclosed and hidden attribute
+// sets are inconsistent (see ProofD.checkStructure and ProofU.checkStructure).
+var ErrInvalidProofStructure = errors.New("Proof has an invalid structure")
+
 // correctResponseSizes checks the sizes of the elements in the ProofU proof.
 func (p *ProofU) correctResponseSizes(pk *gabikeys.PublicKey) bool {
 	minimum := big.NewInt(0)
 	maximum := new(big.Int).Lsh(big.NewInt(1), pk.Params.LvPrimeCommit+1)
 	maximum.Sub(maximum, big.NewInt(1))
 
-	return p.VPrimeResponse.Cmp(minimum) >= 0 && p.VPrimeResponse.Cmp(maximum) <= 0
+	if p.VPrimeResponse.Cmp(minimum) < 0 || p.VPrimeResponse.Cmp(maximum) > 0 {
+		return false
+	}
+
+	// The user's shares of the random blind attributes have the same response
+	// size bound as the other commitments: a randomizer of LmCommit bits plus
+	// a challenge times a value of at most Lm-1 bits (see NewCredentialBuilder).
+	maximum = new(big.Int).Lsh(big.NewInt(1), pk.Params.LmCommit+1)
+	maximum.Sub(maximum, big.NewInt(1))
+	for _, response := range p.MUserResponses {
+		if response.Cmp(minimum) < 0 || response.Cmp(maximum) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// checkStructure checks that the user-response indices of this proof are
+// structurally valid: they must lie within the range of the public key's
+// attribute bases and they must not contain the secret key index 0. This
+// prevents malformed proofs from crashing the verifier on out-of-range
+// indices (see reconstructUcommit), and it rejects commitments to the secret
+// key through the user responses.
+func (p *ProofU) checkStructure(pk *gabikeys.PublicKey) bool {
+	if p.U == nil || p.C == nil || p.VPrimeResponse == nil || p.SResponse == nil {
+		return false
+	}
+	for i, response := range p.MUserResponses {
+		if i < 1 || i >= len(pk.R) || response == nil {
+			return false
+		}
+	}
+	return true
+}
+
+// correctUserResponseIndices reports whether the keys of this proof's
+// MUserResponses are exactly the credential indices of the given random blind
+// attributes, i.e. one plus each of the given attribute indices (using the
+// same indexing convention as the blind parameters of NewCredentialBuilder and
+// Issuer.IssueSignature). During issuance the user may contribute randomness
+// only for the random blind attributes; a user response at any other index
+// shifts an issuer-signed attribute value by an amount of the user's choosing,
+// so commitments whose ProofU fails this check must be rejected (security
+// review of 2026-12-11, finding B).
+func (p *ProofU) correctUserResponseIndices(pk *gabikeys.PublicKey, randomBlindAttributeIndices []int) bool {
+	expected := make(map[int]struct{}, len(randomBlindAttributeIndices))
+	for _, i := range randomBlindAttributeIndices {
+		if i < 0 || i+1 >= len(pk.R) {
+			return false
+		}
+		expected[i+1] = struct{}{}
+	}
+	if len(p.MUserResponses) != len(expected) {
+		return false
+	}
+	for k := range p.MUserResponses {
+		if _, ok := expected[k]; !ok {
+			return false
+		}
+	}
+	for k := range expected {
+		if p.MUserResponses[k] == nil {
+			return false
+		}
+	}
+	return true
 }
 
 // VerifyWithChallenge verifies whether the proof is correct.
 func (p *ProofU) VerifyWithChallenge(pk *gabikeys.PublicKey, reconstructedChallenge *big.Int) bool {
-	return p.correctResponseSizes(pk) && p.C.Cmp(reconstructedChallenge) == 0
+	return p.checkStructure(pk) && p.correctResponseSizes(pk) && p.C.Cmp(reconstructedChallenge) == 0
+}
+
+// VerifyWithChallengeAndBlind verifies whether the proof is correct and
+// whether the user's responses occur at exactly the credential indices of the
+// given random blind attributes (see correctUserResponseIndices). This is the
+// variant of VerifyWithChallenge that verifiers must use when checking the
+// commitments of an issuance session: a ProofU that merely passes
+// VerifyWithChallenge may still shift issuer-signed attribute values through
+// MUserResponses entries at indices that are not random blind attributes of
+// the credential being issued (security review of 2026-12-11, finding B).
+func (p *ProofU) VerifyWithChallengeAndBlind(pk *gabikeys.PublicKey, reconstructedChallenge *big.Int, randomBlindAttributeIndices []int) bool {
+	return p.checkStructure(pk) && p.correctResponseSizes(pk) &&
+		p.correctUserResponseIndices(pk, randomBlindAttributeIndices) &&
+		p.C.Cmp(reconstructedChallenge) == 0
 }
 
 // reconstructUcommit reconstructs U from the information in the proof and the
@@ -124,6 +208,9 @@ func (p *ProofU) Challenge() *big.Int {
 // ChallengeContribution returns the contribution of this proof to the
 // challenge.
 func (p *ProofU) ChallengeContribution(pk *gabikeys.PublicKey) ([]*big.Int, error) {
+	if !p.checkStructure(pk) {
+		return nil, ErrInvalidProofStructure
+	}
 	Ucommit, err := p.reconstructUcommit(pk)
 	if err != nil {
 		return nil, err
@@ -213,6 +300,62 @@ func (p *ProofD) correctResponseSizes(pk *gabikeys.PublicKey) bool {
 	return p.EResponse.Cmp(minimum) >= 0 && p.EResponse.Cmp(maximum) <= 0
 }
 
+// checkStructure checks that this proof's disclosed and hidden attribute sets
+// are structurally valid:
+//
+//   - every index lies within the public key's attribute bases;
+//   - no index occurs in both ADisclosed and AResponses;
+//   - together the indices cover exactly the attributes of the proof, i.e.
+//     0..numAttributes-1 with no gaps and no overlaps, where numAttributes is
+//     at least 1 (the secret key) and at most len(pk.R).
+//
+// Honest proofs always have this structure: disclosure proofs commit to and
+// respond for every attribute of the credential exactly once (see
+// DisclosureProofBuilder.CreateProof), and ProofD instances can also be
+// constructed directly with a valid structure (see gabi_test.go). An attacker
+// who controls an index that is both disclosed and hidden can shift the value
+// verified by reconstructZ from the disclosed value to any value of their
+// choosing without affecting the challenge, so proofs failing this check must
+// be rejected (security review of 2026-12-11, finding A).
+func (p *ProofD) checkStructure(pk *gabikeys.PublicKey) bool {
+	if p.C == nil || p.A == nil || p.EResponse == nil || p.VResponse == nil {
+		return false
+	}
+	numAttributes := len(p.ADisclosed) + len(p.AResponses)
+	if numAttributes < 1 || numAttributes > len(pk.R) {
+		return false
+	}
+	covered := make([]bool, numAttributes)
+	for i, attribute := range p.ADisclosed {
+		if i < 0 || i >= numAttributes || covered[i] || attribute == nil {
+			return false
+		}
+		covered[i] = true
+	}
+	for i, response := range p.AResponses {
+		if i < 0 || i >= numAttributes || covered[i] || response == nil {
+			return false
+		}
+		covered[i] = true
+	}
+	for _, covered := range covered {
+		if !covered {
+			return false
+		}
+	}
+	// The secret key (index 0) is never disclosed.
+	if _, ok := p.ADisclosed[0]; ok {
+		return false
+	}
+	// Range proofs prove properties of hidden attributes.
+	for i := range p.RangeProofs {
+		if p.AResponses[i] == nil {
+			return false
+		}
+	}
+	return true
+}
+
 // reconstructZ reconstructs Z from the information in the proof and the
 // provided public key.
 func (p *ProofD) reconstructZ(pk *gabikeys.PublicKey) (*big.Int, error) {
@@ -276,6 +419,9 @@ func (p *ProofD) HasNonRevocationProof() bool {
 // VerifyWithChallenge verifies the proof against the given public key and the provided
 // reconstructed challenge.
 func (p *ProofD) VerifyWithChallenge(pk *gabikeys.PublicKey, reconstructedChallenge *big.Int) bool {
+	if !p.checkStructure(pk) {
+		return false
+	}
 	var notrevoked bool
 	// Validate non-revocation
 	if p.HasNonRevocationProof() {
@@ -297,6 +443,9 @@ func (p *ProofD) VerifyWithChallenge(pk *gabikeys.PublicKey, reconstructedChalle
 // ChallengeContribution returns the contribution of this proof to the
 // challenge.
 func (p *ProofD) ChallengeContribution(pk *gabikeys.PublicKey) ([]*big.Int, error) {
+	if !p.checkStructure(pk) {
+		return nil, ErrInvalidProofStructure
+	}
 	z, err := p.reconstructZ(pk)
 	if err != nil {
 		return nil, errors.WrapPrefix(err, "Could not reconstruct Z", 0)
