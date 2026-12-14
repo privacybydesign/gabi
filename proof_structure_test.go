@@ -5,6 +5,7 @@
 package gabi
 
 import (
+	"maps"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -107,12 +108,8 @@ func TestProofDStructureRejectsMalformedProofs(t *testing.T) {
 			AResponses: make(map[int]*big.Int, len(base.AResponses)),
 			ADisclosed: make(map[int]*big.Int, len(base.ADisclosed)),
 		}
-		for k, v := range base.AResponses {
-			proof.AResponses[k] = v
-		}
-		for k, v := range base.ADisclosed {
-			proof.ADisclosed[k] = v
-		}
+		maps.Copy(proof.AResponses, base.AResponses)
+		maps.Copy(proof.ADisclosed, base.ADisclosed)
 		return proof
 	}
 
@@ -230,9 +227,7 @@ func TestProofUStructureRejectsMalformedProofs(t *testing.T) {
 			U: base.U, C: base.C, VPrimeResponse: base.VPrimeResponse, SResponse: base.SResponse,
 			MUserResponses: make(map[int]*big.Int, len(base.MUserResponses)),
 		}
-		for k, v := range base.MUserResponses {
-			proof.MUserResponses[k] = v
-		}
+		maps.Copy(proof.MUserResponses, base.MUserResponses)
 		return proof
 	}
 
