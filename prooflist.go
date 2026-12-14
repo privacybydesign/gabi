@@ -75,10 +75,47 @@ func (pl ProofList) challengeContributions(publicKeys []*gabikeys.PublicKey, _, 
 // or one and the same keyshare server).
 // An empty ProofList is not considered valid.
 func (pl ProofList) Verify(publicKeys []*gabikeys.PublicKey, context, nonce *big.Int, issig bool, keyshareServers []string) bool {
+	return pl.verify(publicKeys, context, nonce, issig, keyshareServers, nil, false)
+}
+
+// VerifyWithBlinds returns true when all the proofs inside verify, and
+// additionally, the user responses of every ProofU occur at exactly the
+// credential indices of the random blind attributes of the credential being
+// issued. The blinds parameter must contain one entry per ProofU in the list,
+// in order: the random blind attribute indices of the credential corresponding
+// to that ProofU, in the same indexing convention as the blind parameters of
+// NewCredentialBuilder and Issuer.IssueSignature (a nil entry meaning that
+// the credential has no random blind attributes). Proofs other than ProofU
+// are verified as in Verify.
+//
+// Issuers must use this function instead of Verify when verifying the
+// commitments of an issuance session: a ProofU that passes Verify may still
+// shift issuer-signed attribute values through MUserResponses entries at
+// indices that are not random blind attributes of the credential being issued,
+// yielding a genuinely signed credential with attacker-chosen attribute values
+// (security review of 2026-12-11, finding B).
+func (pl ProofList) VerifyWithBlinds(publicKeys []*gabikeys.PublicKey, context, nonce *big.Int, issig bool, keyshareServers []string, blinds [][]int) bool {
+	return pl.verify(publicKeys, context, nonce, issig, keyshareServers, blinds, true)
+}
+
+func (pl ProofList) verify(publicKeys []*gabikeys.PublicKey, context, nonce *big.Int, issig bool, keyshareServers []string, blinds [][]int, enforceBlinds bool) bool {
 	if len(pl) == 0 ||
 		len(pl) != len(publicKeys) ||
 		len(keyshareServers) > 0 && len(pl) != len(keyshareServers) {
 		return false
+	}
+
+	// The blind set of every ProofU must be specified exactly once.
+	if enforceBlinds {
+		numProofU := 0
+		for _, proof := range pl {
+			if _, ok := proof.(*ProofU); ok {
+				numProofU++
+			}
+		}
+		if len(blinds) != numProofU {
+			return false
+		}
 	}
 
 	// If the secret key comes from a credential whose scheme manager has a keyshare server,
@@ -98,8 +135,16 @@ func (pl ProofList) Verify(publicKeys []*gabikeys.PublicKey, context, nonce *big
 	// so the check below verifies that all creds share the same secret key.
 	kss := ""
 
+	proofUIndex := 0
 	for i, proof := range pl {
-		if !proof.VerifyWithChallenge(publicKeys[i], expectedChallenge) {
+		var verified bool
+		if proofU, ok := proof.(*ProofU); ok && enforceBlinds {
+			verified = proofU.VerifyWithChallengeAndBlind(publicKeys[i], expectedChallenge, blinds[proofUIndex])
+			proofUIndex++
+		} else {
+			verified = proof.VerifyWithChallenge(publicKeys[i], expectedChallenge)
+		}
+		if !verified {
 			return false
 		}
 		if len(keyshareServers) > 0 {
